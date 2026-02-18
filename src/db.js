@@ -55,6 +55,17 @@ export function initDb() {
         created_at TEXT NOT NULL
       )`
     );
+
+    db.run(
+      `CREATE TABLE IF NOT EXISTS doctor_accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        doctor_id TEXT NOT NULL UNIQUE,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (doctor_id) REFERENCES doctors(id)
+      )`
+    );
   });
 }
 

@@ -239,9 +239,15 @@ app.post("/api/bookings", async (req, res) => {
       return;
     }
 
+    const doctor = await get("SELECT id FROM doctors WHERE id = ?", [doctorId]);
+    if (!doctor) {
+      res.status(404).json({ error: "Doctor not found" });
+      return;
+    }
+
     const result = await run(
       "INSERT INTO bookings (user_id, doctor_id, date, time, status) VALUES (?, ?, ?, ?, ?)",
-      [userId, doctorId, date, time, "confirmed"]
+      [String(userId), doctorId, date, time, "confirmed"]
     );
 
     res.status(201).json({
@@ -272,6 +278,13 @@ app.delete("/api/bookings/:id", async (req, res) => {
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString("hex");
+}
+
+function verifyPassword(password, passwordHash) {
+  const [salt, storedHash] = (passwordHash || "").split(":");
+  if (!salt || !storedHash) return false;
+  const hash = hashPassword(password, salt);
+  return hash === storedHash;
 }
 
 app.post("/api/auth/signup", async (req, res) => {
@@ -306,6 +319,7 @@ app.post("/api/auth/signup", async (req, res) => {
         name,
         email: email.toLowerCase(),
         updated: true,
+        role: "patient",
       });
       return;
     }
@@ -319,6 +333,7 @@ app.post("/api/auth/signup", async (req, res) => {
       id: result.lastID,
       name,
       email: email.toLowerCase(),
+      role: "patient",
     });
   } catch (err) {
     res.status(500).json({ error: "Failed to sign up" });
@@ -342,10 +357,7 @@ app.post("/api/auth/login", async (req, res) => {
       return;
     }
 
-    const [salt, storedHash] = user.password_hash.split(":");
-    const hash = hashPassword(password, salt);
-
-    if (hash !== storedHash) {
+    if (!verifyPassword(password, user.password_hash)) {
       res.status(401).json({ error: "Invalid credentials" });
       return;
     }
@@ -354,6 +366,7 @@ app.post("/api/auth/login", async (req, res) => {
       id: user.id,
       name: user.name,
       email: user.email,
+      role: "patient",
     });
   } catch (err) {
     res.status(500).json({ error: "Failed to login" });
@@ -383,9 +396,181 @@ app.put("/api/auth/profile", async (req, res) => {
       userId,
     ]);
 
-    res.json({ id: userId, name, email: email.toLowerCase() });
+    res.json({ id: userId, name, email: email.toLowerCase(), role: "patient" });
   } catch (err) {
     res.status(500).json({ error: "Failed to update profile" });
+  }
+});
+
+app.post("/api/doctor-auth/signup", async (req, res) => {
+  try {
+    const { doctorId, email, password } = req.body;
+    if (!doctorId || !email || !password) {
+      res
+        .status(400)
+        .json({ error: "doctorId, email, and password are required" });
+      return;
+    }
+
+    const doctor = await get("SELECT * FROM doctors WHERE id = ?", [doctorId]);
+    if (!doctor) {
+      res.status(404).json({ error: "Doctor profile not found for this doctorId" });
+      return;
+    }
+
+    const lowerEmail = email.toLowerCase();
+    const existing = await get(
+      "SELECT * FROM doctor_accounts WHERE doctor_id = ? OR email = ?",
+      [doctorId, lowerEmail]
+    );
+    if (existing) {
+      res.status(409).json({ error: "Doctor account already exists" });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString("hex");
+    const passwordHash = `${salt}:${hashPassword(password, salt)}`;
+    const createdAt = new Date().toISOString();
+    const result = await run(
+      "INSERT INTO doctor_accounts (doctor_id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+      [doctorId, lowerEmail, passwordHash, createdAt]
+    );
+
+    res.status(201).json({
+      id: result.lastID,
+      doctorId: doctor.id,
+      name: doctor.name,
+      email: lowerEmail,
+      role: "doctor",
+      specialty: doctor.specialty,
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to create doctor account" });
+  }
+});
+
+app.post("/api/doctor-auth/login", async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    if (!email || !password) {
+      res.status(400).json({ error: "email and password are required" });
+      return;
+    }
+
+    const lowerEmail = email.toLowerCase();
+    const account = await get(
+      `SELECT doctor_accounts.id as account_id, doctor_accounts.doctor_id, doctor_accounts.email,
+              doctor_accounts.password_hash, doctors.name, doctors.specialty
+       FROM doctor_accounts
+       JOIN doctors ON doctors.id = doctor_accounts.doctor_id
+       WHERE doctor_accounts.email = ?`,
+      [lowerEmail]
+    );
+
+    if (!account || !verifyPassword(password, account.password_hash)) {
+      res.status(401).json({ error: "Invalid credentials" });
+      return;
+    }
+
+    res.json({
+      id: account.account_id,
+      doctorId: account.doctor_id,
+      name: account.name,
+      email: account.email,
+      role: "doctor",
+      specialty: account.specialty,
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to login doctor" });
+  }
+});
+
+app.get("/api/doctor/bookings", async (req, res) => {
+  try {
+    const doctorId = req.query.doctorId;
+    if (!doctorId) {
+      res.status(400).json({ error: "doctorId is required" });
+      return;
+    }
+
+    const bookings = await all(
+      `SELECT bookings.*, users.name as patient_name, users.email as patient_email
+       FROM bookings
+       LEFT JOIN users ON CAST(users.id AS TEXT) = bookings.user_id
+       WHERE bookings.doctor_id = ?
+       ORDER BY bookings.date ASC, bookings.time ASC`,
+      [doctorId]
+    );
+    res.json(bookings);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch doctor appointments" });
+  }
+});
+
+app.patch("/api/doctor/bookings/:id/status", async (req, res) => {
+  try {
+    const { doctorId, status } = req.body;
+    const bookingId = req.params.id;
+    const allowedStatus = ["confirmed", "completed", "cancelled"];
+    if (!doctorId || !status) {
+      res.status(400).json({ error: "doctorId and status are required" });
+      return;
+    }
+    if (!allowedStatus.includes(status)) {
+      res.status(400).json({ error: "Invalid status value" });
+      return;
+    }
+
+    const existing = await get(
+      "SELECT * FROM bookings WHERE id = ? AND doctor_id = ?",
+      [bookingId, doctorId]
+    );
+    if (!existing) {
+      res.status(404).json({ error: "Appointment not found for this doctor" });
+      return;
+    }
+
+    await run("UPDATE bookings SET status = ? WHERE id = ? AND doctor_id = ?", [
+      status,
+      bookingId,
+      doctorId,
+    ]);
+
+    res.json({ ok: true, id: Number(bookingId), status });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to update appointment status" });
+  }
+});
+
+app.get("/api/doctor/stats", async (req, res) => {
+  try {
+    const doctorId = req.query.doctorId;
+    if (!doctorId) {
+      res.status(400).json({ error: "doctorId is required" });
+      return;
+    }
+
+    const totalRow = await get(
+      "SELECT COUNT(*) as count FROM bookings WHERE doctor_id = ?",
+      [doctorId]
+    );
+    const today = new Date().toISOString().slice(0, 10);
+    const todayRow = await get(
+      "SELECT COUNT(*) as count FROM bookings WHERE doctor_id = ? AND date = ?",
+      [doctorId, today]
+    );
+    const completedRow = await get(
+      "SELECT COUNT(*) as count FROM bookings WHERE doctor_id = ? AND status = ?",
+      [doctorId, "completed"]
+    );
+
+    res.json({
+      totalAppointments: totalRow?.count || 0,
+      todayAppointments: todayRow?.count || 0,
+      completedAppointments: completedRow?.count || 0,
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch doctor stats" });
   }
 });
 
